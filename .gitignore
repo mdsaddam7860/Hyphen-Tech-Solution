@@ -1,0 +1,10 @@
+node_modules/
+.next/
+.env*.local
+.env
+next-env.d.ts
+*.tsbuildinfo
+screenshots/
+data/uploads/
+backups/
+prisma/seed-manifest.report.json

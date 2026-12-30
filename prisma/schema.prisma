@@ -1,0 +1,777 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// 1. IDENTITY, DB SESSIONS, MANDATORY TOTP & APPEND-ONLY AUDIT LOG (4 models)
+// ============================================================================
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  EDITOR
+  SEO_MANAGER
+}
+
+enum SessionScope {
+  FULL
+  MFA_SETUP_ONLY
+}
+
+model User {
+  id                  String    @id @default(cuid())
+  email               String    @unique
+  name                String
+  passwordHash        String    // Argon2id PHC string
+  role                Role
+  isActive            Boolean   @default(true)
+  mustChangePassword  Boolean   @default(false)
+
+  // Two-step sign-in (mandatory for SUPER_ADMIN and ADMIN)
+  totpEnabled         Boolean   @default(false)
+  totpSecretEnc       String?   // AES-256-GCM: v<ver>:<ivB64>:<tagB64>:<ctB64>
+  totpKeyVersion      Int       @default(1)
+  totpBackupCodesHash String[]  @default([])
+  totpVerifiedAt      DateTime?
+
+  failedLoginCount    Int       @default(0)
+  lockedUntil         DateTime?
+  lastSeenAt          DateTime?
+
+  // Soft delete only — hard deletion is restricted when referenced by audit/approval/invite/content history
+  deletedAt           DateTime?
+  deletedById         String?
+
+  invitedById         String?
+  invitedBy           User?     @relation("UserInviter", fields: [invitedById], references: [id], onDelete: Restrict)
+  invitedUsers        User[]    @relation("UserInviter")
+
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  sessions            Session[]
+  invitesSent         UserInvite[]      @relation("InviteCreator")
+  auditLogs           AuditLog[]        @relation("AuditActor")
+  createdEntries      ContentEntry[]    @relation("EntryCreator")
+  updatedEntries      ContentEntry[]    @relation("EntryUpdater")
+  revisions           ContentRevision[]
+  approvalHistories   ApprovalHistory[]
+  assignedLeads       Lead[]            @relation("LeadAssignee")
+  leadNotes           LeadNote[]
+  uploadedMedia       MediaAsset[]
+
+  @@index([role, isActive])
+  @@index([isActive, deletedAt])
+  @@index([lockedUntil])
+}
+
+model UserInvite {
+  id          String    @id @default(cuid())
+  email       String
+  role        Role
+  tokenHash   String    @unique
+  expiresAt   DateTime
+  acceptedAt  DateTime?
+  revokedAt   DateTime?
+  invitedById String
+  invitedBy   User      @relation("InviteCreator", fields: [invitedById], references: [id], onDelete: Restrict)
+  createdAt   DateTime  @default(now())
+
+  @@index([email, expiresAt])
+}
+
+model Session {
+  id           String       @id @default(cuid())
+  userId       String
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash    String       @unique
+  csrfSecret   String
+  scope        SessionScope @default(FULL)
+  ipHash       String?
+  userAgent    String?
+  lastActiveAt DateTime     @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  createdAt    DateTime     @default(now())
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model AuditLog {
+  id                 String   @id @default(cuid())
+  actorId            String?
+  actor              User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: Restrict)
+  actorRole          Role?
+  actorEmailSnapshot String?
+  actorNameSnapshot  String?
+  action             String
+  entityType         String
+  entityId           String?
+  targetLabel        String?
+  diffJson           Json?
+  ipHash             String?
+  createdAt          DateTime @default(now())
+
+  @@index([createdAt(sort: Desc)])
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+}
+
+// ============================================================================
+// 2. CMS PUBLISHING WORKFLOW (DECOUPLED FROM BUSINESS APPROVALS) (2 models)
+// ============================================================================
+
+enum ContentKind {
+  PAGE
+  SERVICE
+  PLATFORM
+  INTEGRATION
+  INDUSTRY
+  REGION
+  ARTICLE
+  CASE_STUDY
+  LEGAL
+}
+
+enum WorkflowStatus {
+  DRAFT
+  IN_REVIEW
+  PUBLISHED
+  ARCHIVED
+}
+
+enum ClaimKey {
+  WORKING_TERMS
+  PRIOR_WORK
+  TOOLKIT_LINK
+}
+
+model ContentEntry {
+  id                   String         @id @default(cuid())
+  kind                 ContentKind
+  slug                 String
+  path                 String         @unique
+  title                String
+  combinedTitle        String?
+  label                String
+  summary              String
+  eyebrow              String?
+  evidenceLabel        String?
+  serviceKey           String?
+  parentPath           String?
+  relatedPaths         String[]       @default([])
+  blocksJson           Json
+
+  workflowStatus       WorkflowStatus @default(DRAFT)
+  publishedAt          DateTime?
+  contentUpdatedAt     String
+
+  requiredClaimKey     ClaimKey?
+  requiredPlatformKeys String[]       @default([])
+  inDevelopmentDefault Boolean        @default(false)
+  noSitemap            Boolean        @default(false)
+  productNamesNote     Boolean        @default(false)
+  sortOrder            Int            @default(0)
+
+  createdById          String?
+  createdBy            User?          @relation("EntryCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedById          String?        // ON DELETE RESTRICT: deleting a User cannot reset ownership marker to NULL
+  updatedBy            User?          @relation("EntryUpdater", fields: [updatedById], references: [id], onDelete: Restrict)
+  deletedAt            DateTime?
+  createdAt            DateTime       @default(now())
+  updatedAt            DateTime       @updatedAt
+
+  revisions            ContentRevision[]
+  seoMetadata          SeoMetadata?
+  serviceCatalogItems  ServiceCatalogItem[]
+  platformCatalogItem  PlatformCatalogItem?
+  faqs                 FaqItem[]
+  navigationItems      NavigationItem[]
+
+  @@unique([kind, slug])
+  @@index([kind, workflowStatus, deletedAt])
+  @@index([workflowStatus, updatedAt(sort: Desc)])
+}
+
+model ContentRevision {
+  id            String       @id @default(cuid())
+  entryId       String
+  entry         ContentEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  versionNumber Int
+  snapshotJson  Json
+  changeNote    String?
+  createdById   String?
+  createdBy     User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt     DateTime     @default(now())
+
+  @@unique([entryId, versionNumber])
+  @@index([entryId, createdAt(sort: Desc)])
+}
+
+// ============================================================================
+// 3. CATALOG & SEPARATE BUSINESS APPROVAL GOVERNANCE (11 models)
+// ============================================================================
+
+enum PublishDecision {
+  YES
+  NO
+  PENDING
+}
+
+enum PublicServiceStatus {
+  DELIVERED
+  OFFERED
+  IN_DEVELOPMENT
+}
+
+enum DeliveryModel {
+  IN_HOUSE
+  IN_HOUSE_OR_CONTRACTOR
+  PARTNER
+  PLANNED
+}
+
+enum PlatformClaim {
+  DELIVERED_EXPERIENCE
+  CAN_IMPLEMENT
+  NOT_OFFERED
+}
+
+enum DecisionSource {
+  SEED_BASELINE
+  ADMIN_UI
+}
+
+enum ApprovalTargetType {
+  SERVICE
+  PLATFORM
+  ERP_MODULE
+  CLAIM_GATE
+}
+
+model ServiceCategory {
+  id          String               @id
+  title       String
+  summary     String
+  sortOrder   Int                  @default(0)
+  updatedById String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  services    ServiceCatalogItem[]
+
+  @@index([sortOrder])
+}
+
+model HomeCard {
+  id          String   @id
+  title       String
+  text        String
+  href        String
+  cta         String
+  serviceKeys String[] @default([])
+  sortOrder   Int      @default(0)
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([sortOrder])
+}
+
+model ServiceCatalogItem {
+  id                String           @id
+  categoryId        String
+  category          ServiceCategory  @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  pageSlug          String
+  entryId           String?
+  entry             ContentEntry?    @relation(fields: [entryId], references: [id], onDelete: SetNull)
+  anchor            String?
+  title             String
+  navLabel          String
+  summary           String
+  inDevelopmentFlag Boolean          @default(false)
+  showInNav         Boolean          @default(true)
+  showOnHomepage    Boolean          @default(true)
+  showInSitemap     Boolean          @default(true)
+  regions           String[]         @default(["IN", "AE"])
+  sortOrder         Int              @default(0)
+  updatedById       String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  approval          ServiceApproval?
+
+  @@index([categoryId, sortOrder])
+  @@index([pageSlug, sortOrder])
+}
+
+model ServiceApproval {
+  id              String               @id @default(cuid())
+  serviceKey      String               @unique
+  service         ServiceCatalogItem   @relation(fields: [serviceKey], references: [id], onDelete: Restrict)
+
+  publish         PublishDecision      @default(PENDING)
+  publicStatus    PublicServiceStatus?
+  delivery        DeliveryModel?
+  evidence        String?
+  wordingApproved Boolean              @default(false)
+  finalApproval   Boolean              @default(false)
+
+  decisionSource  DecisionSource       @default(SEED_BASELINE)
+  decidedById     String?
+  decidedAt       DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  @@index([publish, finalApproval])
+}
+
+model PlatformCatalogItem {
+  id          String            @id
+  name        String
+  text        String
+  href        String
+  entryId     String?           @unique
+  entry       ContentEntry?     @relation(fields: [entryId], references: [id], onDelete: SetNull)
+  sortOrder   Int               @default(0)
+  updatedById String?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  approval    PlatformApproval?
+
+  @@index([sortOrder])
+}
+
+model PlatformApproval {
+  id                String               @id @default(cuid())
+  platformKey       String               @unique
+  platform          PlatformCatalogItem  @relation(fields: [platformKey], references: [id], onDelete: Restrict)
+
+  publish           PublishDecision      @default(PENDING)
+  publicStatus      PublicServiceStatus?
+  delivery          DeliveryModel?
+  evidence          String?
+  wordingApproved   Boolean              @default(false)
+  finalApproval     Boolean              @default(false)
+
+  canDeliver        Boolean              @default(false)
+  acceptingProjects Boolean              @default(false)
+  claim             PlatformClaim?
+
+  decisionSource    DecisionSource       @default(SEED_BASELINE)
+  decidedById       String?
+  decidedAt         DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  @@index([publish, finalApproval])
+}
+
+model ErpSector {
+  id          String      @id
+  name        String
+  care        String
+  sortOrder   Int         @default(0)
+  updatedById String?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  modules     ErpModule[]
+
+  @@index([sortOrder])
+}
+
+model ErpModule {
+  id          String             @id
+  sectorId    String
+  sector      ErpSector          @relation(fields: [sectorId], references: [id], onDelete: Restrict)
+  title       String
+  description String
+  sortOrder   Int                @default(0)
+  updatedById String?
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  approval    ErpModuleApproval?
+
+  @@index([sectorId, sortOrder])
+}
+
+model ErpModuleApproval {
+  id              String               @id @default(cuid())
+  moduleKey       String               @unique
+  module          ErpModule            @relation(fields: [moduleKey], references: [id], onDelete: Restrict)
+
+  publish         PublishDecision      @default(PENDING)
+  publicStatus    PublicServiceStatus?
+  delivery        DeliveryModel?
+  evidence        String?
+  wordingApproved Boolean              @default(false)
+  finalApproval   Boolean              @default(false)
+
+  decisionSource  DecisionSource       @default(SEED_BASELINE)
+  decidedById     String?
+  decidedAt       DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  @@index([publish, finalApproval])
+}
+
+model ClaimGate {
+  key            ClaimKey       @id
+  label          String
+  description    String
+  isConfirmed    Boolean        @default(false)
+  evidenceNote   String?
+  decisionSource DecisionSource @default(SEED_BASELINE)
+  confirmedById  String?
+  confirmedAt    DateTime?
+  updatedAt      DateTime       @updatedAt
+}
+
+model ApprovalHistory {
+  id                 String             @id @default(cuid())
+  targetType         ApprovalTargetType
+  targetKey          String
+  previousStateJson  Json?
+  newStateJson       Json
+  reason             String?
+  actorId            String?
+  actor              User?              @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  actorEmailSnapshot String?
+  actorNameSnapshot  String?
+  createdAt          DateTime           @default(now())
+
+  @@index([targetType, targetKey, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+}
+
+// ============================================================================
+// 4. SITE STRUCTURE: INDUSTRIES, FAQS, NAVIGATION & MEDIA (4 models)
+// ============================================================================
+
+model IndustryWorkflow {
+  slug        String   @id
+  name        String
+  text        String
+  care        String
+  sortOrder   Int      @default(0)
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([sortOrder])
+}
+
+enum FaqScope {
+  HOME
+  SERVICE
+  PLATFORM
+  INTEGRATION
+  GENERAL
+}
+
+model FaqItem {
+  id               String         @id @default(cuid())
+  scope            FaqScope
+  entryId          String?
+  entry            ContentEntry?  @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  question         String
+  answer           String
+  requiredClaimKey ClaimKey?
+  sortOrder        Int            @default(0)
+  workflowStatus   WorkflowStatus @default(PUBLISHED)
+  updatedById      String?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@unique([scope, question])
+  @@index([scope, workflowStatus, sortOrder])
+  @@index([entryId, sortOrder])
+}
+
+enum NavLocation {
+  HEADER_PRIMARY
+  MOBILE_EXTRA
+  FOOTER_SERVICES
+  FOOTER_COMPANY
+  FOOTER_MARKETS
+  FOOTER_LEGAL
+}
+
+model NavigationItem {
+  id            String           @id @default(cuid())
+  location      NavLocation
+  label         String
+  href          String
+  linkedEntryId String?
+  linkedEntry   ContentEntry?    @relation(fields: [linkedEntryId], references: [id], onDelete: SetNull)
+  parentId      String?
+  parent        NavigationItem?  @relation("NavHierarchy", fields: [parentId], references: [id], onDelete: Cascade)
+  children      NavigationItem[] @relation("NavHierarchy")
+  sortOrder     Int              @default(0)
+  isVisible     Boolean          @default(true)
+  updatedById   String?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@unique([location, href])
+  @@index([location, isVisible, sortOrder])
+}
+
+enum MediaStorageProvider {
+  LOCAL
+  S3_COMPATIBLE
+}
+
+model MediaAsset {
+  id           String               @id @default(cuid())
+  filename     String
+  storageKey   String               @unique
+  provider     MediaStorageProvider @default(LOCAL)
+  publicUrl    String
+  mimeType     String
+  sizeBytes    Int
+  width        Int?
+  height       Int?
+  altText      String?
+  isDecorative Boolean              @default(false)
+  caption      String?
+  uploadedById String?
+  uploadedBy   User?                @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  ogUsages     SeoMetadata[]
+
+  @@index([createdAt(sort: Desc)])
+  @@index([isDecorative, altText])
+}
+
+// ============================================================================
+// 5. SEO MANAGER & REDIRECTS (2 models)
+// ============================================================================
+
+enum SchemaType {
+  WEB_PAGE
+  SERVICE
+  CONTACT_PAGE
+  BLOG_POSTING
+  ARTICLE
+}
+
+enum RegionalTarget {
+  GLOBAL
+  INDIA
+  UAE
+}
+
+model SeoMetadata {
+  id                String         @id @default(cuid())
+  entryId           String         @unique
+  entry             ContentEntry   @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  metaTitle         String
+  metaDescription   String
+  focusKeyword      String?
+  secondaryKeywords String[]       @default([])
+  canonicalUrl      String?
+  allowIndexing     Boolean        @default(true)
+  includeInSitemap  Boolean        @default(true)
+  ogTitle           String?
+  ogDescription     String?
+  ogImageAssetId    String?
+  ogImageAsset      MediaAsset?    @relation(fields: [ogImageAssetId], references: [id], onDelete: SetNull)
+  schemaType        SchemaType     @default(WEB_PAGE)
+  jsonLdOverride    Json?
+  regionalTarget    RegionalTarget @default(GLOBAL)
+  regionalKeywords  String[]       @default([])
+  updatedById       String?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@index([allowIndexing, includeInSitemap])
+  @@index([regionalTarget])
+}
+
+model RedirectRule {
+  id              String    @id @default(cuid())
+  sourcePath      String    @unique
+  destinationPath String?
+  statusCode      Int       @default(301)
+  isActive        Boolean   @default(true)
+  hitCount        Int       @default(0)
+  lastHitAt       DateTime?
+  note            String?
+  createdById     String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([isActive, sourcePath])
+}
+
+// ============================================================================
+// 6. LEADS, TRANSACTIONAL OUTBOX & DELIVERY HISTORY (4 models)
+// ============================================================================
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  PROPOSAL
+  WON
+  LOST
+  SPAM
+}
+
+enum OutboxChannel {
+  RESEND_INTERNAL
+  HUBSPOT_SYNC
+  META_CAPI
+  TWENTY_CRM_SYNC
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  FAILED
+  DEAD_LETTER
+  SKIPPED
+}
+
+model Lead {
+  id                 String        @id @default(cuid())
+  referenceCode      String        @unique
+  name               String
+  email              String
+  company            String
+  country            String
+  service            String
+  systems            String[]      @default([])
+  message            String
+  phone              String        @default("")
+
+  sourcePage         String        @default("")
+  utmSource          String        @default("")
+  utmMedium          String        @default("")
+  utmCampaign        String        @default("")
+  consentAt          DateTime
+  consentTextVersion String
+
+  status             LeadStatus    @default(NEW)
+  assignedToId       String?
+  assignedTo         User?         @relation("LeadAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  nextFollowUpAt     DateTime?
+
+  hubspotContactId   String?
+  hubspotDealId      String?
+  hubspotSyncStatus  OutboxStatus  @default(PENDING)
+  emailSyncStatus    OutboxStatus  @default(PENDING)
+
+  ipHash             String?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  notes              LeadNote[]
+  outboxJobs         LeadOutboxJob[]
+  deliveryAttempts   LeadDeliveryAttempt[]
+
+  @@index([createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([hubspotSyncStatus, createdAt(sort: Desc)])
+  @@index([emailSyncStatus, createdAt(sort: Desc)])
+  @@index([email])
+}
+
+model LeadNote {
+  id        String   @id @default(cuid())
+  leadId    String
+  lead      Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  authorId  String?
+  author    User?    @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  body      String
+  createdAt DateTime @default(now())
+
+  @@index([leadId, createdAt(sort: Desc)])
+}
+
+model LeadOutboxJob {
+  id                String        @id @default(cuid())
+  leadId            String
+  lead              Lead          @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  channel           OutboxChannel
+  idempotencyKey    String        @unique
+  status            OutboxStatus  @default(PENDING)
+  attemptCount      Int           @default(0)
+  maxAttempts       Int           @default(5)
+  nextRetryAt       DateTime      @default(now())
+  lockedAt          DateTime?
+  lastAttemptAt     DateTime?
+  completedAt       DateTime?
+  providerMessageId String?
+  lastError         String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  attempts          LeadDeliveryAttempt[]
+
+  @@unique([leadId, channel])
+  @@index([status, nextRetryAt])
+  @@index([channel, status])
+}
+
+model LeadDeliveryAttempt {
+  id                String        @id @default(cuid())
+  leadId            String
+  lead              Lead          @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  jobId             String
+  job               LeadOutboxJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  channel           OutboxChannel
+  attemptNumber     Int
+  triggeredBy       String        @default("AUTOMATIC")
+  triggeredByUserId String?
+  succeeded         Boolean
+  httpStatus        Int?
+  providerMessageId String?
+  errorSummary      String?
+  durationMs        Int?
+  createdAt         DateTime      @default(now())
+
+  @@index([leadId, createdAt(sort: Desc)])
+  @@index([jobId, attemptNumber])
+}
+
+// ============================================================================
+// 7. SITE SETTINGS, ENCRYPTED SECRETS & DB RATE LIMITING (2 models)
+// ============================================================================
+
+model SiteSetting {
+  key            String   @id
+  valueJson      Json?
+  encryptedValue String?
+  keyVersion     Int      @default(1)
+  isSecret       Boolean  @default(false)
+  description    String?
+  updatedById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model RateLimitEvent {
+  id        String   @id @default(cuid())
+  scopeKey  String
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+
+  @@index([scopeKey, createdAt])
+  @@index([expiresAt])
+}
