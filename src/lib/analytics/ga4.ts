@@ -43,13 +43,13 @@ export function updateGa4ConsentMode(granted: boolean): void {
   }
 }
 
-export function initGa4(measurementId: string): void {
+export function initGa4(measurementId: string, hasAnalyticsConsent = false): void {
   if (typeof document === "undefined") return;
   const trimmed = measurementId.trim();
   if (!trimmed) return;
 
   ensureGtagQueue();
-  updateGa4ConsentMode(true);
+  updateGa4ConsentMode(hasAnalyticsConsent);
 
   if (initializedMeasurementId === trimmed) return;
   const scriptId = "hyphen-ga4-script";
