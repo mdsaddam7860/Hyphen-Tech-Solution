@@ -8,3 +8,5 @@ screenshots/
 data/uploads/
 backups/
 prisma/seed-manifest.report.json
+
+test.js

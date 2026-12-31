@@ -1,5 +1,5 @@
 import "server-only";
-import { randomBytes, randomInt } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import type { OutboxChannel, OutboxStatus } from "@prisma/client";
 import { emailFor } from "@/lib/leads/resend";
 import type { Lead as LeadPayload } from "@/lib/leads/types";
@@ -10,6 +10,10 @@ import { getTwentyRuntimeConfig, syncEnquiryToTwentyCrm } from "./twenty-crm";
 const BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 const STALE_PROCESSING_MS = 10 * 60_000;
 const DUPLICATE_WINDOW_MS = 5 * 60_000;
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value.trim().toLowerCase()).digest("hex");
+}
 
 export function computeBackoffWithJitter(attemptCount: number, nowMs = Date.now(), jitterFn?: (max: number) => number): Date {
   const idx = Math.min(Math.max(attemptCount - 1, 0), BACKOFF_MS.length - 1);
@@ -109,6 +113,7 @@ export async function persistLeadWithOutbox(
       data: [
         { leadId: created.id, channel: "RESEND_INTERNAL", idempotencyKey: `enquiry:${created.id}:RESEND_INTERNAL:v1`, status: "PENDING" },
         { leadId: created.id, channel: "TWENTY_CRM_SYNC", idempotencyKey: `enquiry:${created.id}:TWENTY_CRM_SYNC:v1`, status: "PENDING" },
+        { leadId: created.id, channel: "META_CAPI", idempotencyKey: `enquiry:${created.id}:META_CAPI:v1`, status: "PENDING" },
       ],
     });
 
@@ -288,8 +293,66 @@ export async function dispatchOutboxJob(
       }
     }
   } else if (channel === "META_CAPI") {
-    skipped = true;
-    errorSummary = "Meta CAPI disabled in Phase 8 (Twenty CRM uses TWENTY_CRM_SYNC)";
+    const pixelId = process.env.META_PIXEL_ID?.trim();
+    const accessToken = process.env.META_CAPI_ACCESS_TOKEN?.trim();
+    const graphVersion = process.env.META_CAPI_GRAPH_VERSION?.trim() || "v27.0";
+    const testEventCode = process.env.META_CAPI_TEST_EVENT_CODE?.trim();
+
+    if (!pixelId || !accessToken) {
+      skipped = true;
+      errorSummary = "Meta CAPI not configured (missing META_PIXEL_ID or META_CAPI_ACCESS_TOKEN)";
+    } else {
+      try {
+        const userData: Record<string, string[]> = {
+          em: [sha256(existing.lead.email)],
+        };
+        if (existing.lead.phone) {
+          const digitsOnly = existing.lead.phone.replace(/\D/g, "");
+          if (digitsOnly) userData.ph = [sha256(digitsOnly)];
+        }
+
+        const payload: Record<string, unknown> = {
+          data: [
+            {
+              event_name: "Lead",
+              event_time: Math.floor(existing.lead.createdAt.getTime() / 1000),
+              action_source: "website",
+              event_id: existing.lead.referenceCode, // matches browser event_id once wired
+              event_source_url: existing.lead.sourcePage
+                ? `https://www.hyphentechsolution.com${existing.lead.sourcePage}`
+                : "https://www.hyphentechsolution.com/contact",
+              user_data: userData,
+            },
+          ],
+        };
+        if (testEventCode) payload.test_event_code = testEventCode;
+
+        const res = await fetch(`https://graph.facebook.com/${graphVersion}/${pixelId}/events`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(8000),
+          cache: "no-store",
+        });
+
+        httpStatus = res.status;
+        if (res.ok) {
+          succeeded = true;
+          const parsed = (await res.json().catch(() => ({}))) as { fbtrace_id?: string };
+          providerMessageId = parsed.fbtrace_id ?? providerMessageId;
+        } else {
+          errorSummary = `HTTP ${res.status}`;
+          retryable = res.status === 429 || res.status >= 500;
+        }
+      } catch (err) {
+        errorSummary = err instanceof Error ? err.name : "network error";
+        retryable = true;
+      }
+    }
+
   } else {
     skipped = true;
     errorSummary = "HubSpot intentionally not implemented";
@@ -338,10 +401,10 @@ export async function dispatchOutboxJob(
           ? { emailSyncStatus: finalStatus }
           : channel === "TWENTY_CRM_SYNC"
             ? {
-                hubspotSyncStatus: finalStatus,
-                ...(twentyIds?.personId ? { hubspotContactId: twentyIds.personId } : {}),
-                ...(twentyIds?.opportunityId ? { hubspotDealId: twentyIds.opportunityId } : {}),
-              }
+              hubspotSyncStatus: finalStatus,
+              ...(twentyIds?.personId ? { hubspotContactId: twentyIds.personId } : {}),
+              ...(twentyIds?.opportunityId ? { hubspotDealId: twentyIds.opportunityId } : {}),
+            }
             : {},
     });
   });
