@@ -61,10 +61,25 @@ export function ContactForm({
   }, [utm_source, utm_medium, utm_campaign, source_page]);
 
   const problems = Object.entries(errors);
+  const lastTrackedAttempt = useRef<number>(0);
 
   useEffect(() => {
-    if (state.attempt) summary.current?.focus();
-  }, [state.attempt]);
+    if (!state.attempt || state.attempt === lastTrackedAttempt.current) return;
+
+    const hasErrors = Object.keys(state.errors ?? {}).length > 0;
+    const referenceCode = (state as FormState & { referenceCode?: string })
+      .referenceCode;
+
+    if (hasErrors || !referenceCode) return;
+
+    lastTrackedAttempt.current = state.attempt;
+    window.dataLayer = window.dataLayer || [];
+    window.dataLayer.push({
+      event: "generate_lead",
+      event_id: referenceCode,
+      lead_source: "book_a_consultation",
+    });
+  }, [state]);
 
   return (
     // The key remounts the fields after each attempt so typed values are restored.
@@ -116,7 +131,7 @@ export function ContactForm({
               </a>{" "}
               or{" "}
               <a
-                className="!text-error"
+                className="text-error!"
                 href={whatsapp}
                 target="_blank"
                 rel="noopener noreferrer"

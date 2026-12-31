@@ -3,6 +3,7 @@ import localFont from "next/font/local";
 import Script from "next/script";
 import { getPublicSiteConfig } from "@/server/content/provider";
 import "./globals.css";
+import { OrganizationJsonLd } from "@/components/seo/JsonLd";
 
 const sans = localFont({
   variable: "--font-plex-sans",
@@ -31,15 +32,22 @@ export async function generateMetadata(): Promise<Metadata> {
 }
 export const viewport: Viewport = { themeColor: "#0b1b26" };
 
+const SAFE_GTM_ID = /^GTM-[A-Z0-9]+$/i;
+
 export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
   const cfg = await getPublicSiteConfig();
-  const gtmId =
+  const rawGtmId =
     process.env.GTM_CONTAINER_ID?.trim() ||
     process.env.NEXT_PUBLIC_GTM_ID?.trim();
+  const gtmId = rawGtmId && SAFE_GTM_ID.test(rawGtmId) ? rawGtmId : undefined;
+
+  const siteUrl = (
+    cfg?.siteUrl || "https://www.hyphentechsolution.com"
+  ).replace(/\/+$/, "");
 
   return (
     <html lang="en" className={`${sans.variable} ${mono.variable}`}>
@@ -67,6 +75,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
             />
           </noscript>
         ) : null}
+        <OrganizationJsonLd siteUrl={siteUrl} />
         {children}
       </body>
     </html>
