@@ -46,7 +46,8 @@ export default async function RootLayout({
   const gtmId = rawGtmId && SAFE_GTM_ID.test(rawGtmId) ? rawGtmId : undefined;
 
   const siteUrl = (
-    cfg?.siteUrl || "https://www.hyphentechsolution.com"
+    process.env.NEXT_PUBLIC_SITE_URL?.trim() ||
+    "https://www.hyphentechsolution.com"
   ).replace(/\/+$/, "");
 
   return (
