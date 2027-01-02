@@ -8,6 +8,7 @@ import { getPublicSiteConfig } from "@/server/content/provider";
 type Props = { params: Promise<{ legal: string }> };
 
 export const dynamic = "force-dynamic";
+
 export const dynamicParams = true;
 
 export async function generateMetadata({ params }: Props) {
